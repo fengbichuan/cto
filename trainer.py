@@ -17,7 +17,8 @@ from torch.cuda.amp import GradScaler, autocast
 from MedISeg.unet2d.NetworkTrainer.utils.losses_imbalance import DiceLoss
 from MedISeg.unet2d.NetworkTrainer.network_trainer import NetworkTrainer
 from MedISeg.unet2d.NetworkTrainer.utils.util import AverageMeter
-from util import * # Custom utility functions you may have, like TTA, etc.
+# --- (重要) 确保你在这里导入了 structure_loss 和 poly_lr ---
+from util import * # 假设 structure_loss 和 poly_lr 在 util.py 中
 
 # Network model imports
 from network.enCTO import CTO_stitchvit_with_swin
@@ -52,62 +53,45 @@ class netTrainer(NetworkTrainer):
         losses = AverageMeter()
         for i_batch, sampled_batch in enumerate(self.train_loader):
             self.optimizer.zero_grad()
-            volume_batch, label_batch = sampled_batch['image'], sampled_batch['label']
             
-            # --- 修复 1: 在归一化之前，用 [0, 255] 的标签计算 edges ---
-            edges = torch.from_numpy(get_gt_bnd(label_batch.numpy())).cuda()
+            # --- (已修改) ---
+            # 1. 从 batch 中获取所有预处理好的数据
+            volume_batch = sampled_batch['image']
+            label_batch = sampled_batch['label']
+            edges_batch = sampled_batch['edges'] # <-- (新) 直接获取
             
-            # --- 修复 2: 移动到 GPU ---
-            volume_batch, label_batch = volume_batch.cuda(), label_batch.cuda()
-
-            # --- 修复 3 (关键): 归一化标签值 [0, 255] -> [0, 1] ---
-            # 这将修复 2 通道输出时的 "index out of bounds" 崩溃
-            label_batch[label_batch != 0] = 1
-            label_batch = label_batch.long() # 确保为 long 类型以用于索引
-
-            # --- 修复 4 (关键): 正确计算 weit_gray ---
-            # 检查 volume_batch 是 [N, H, W, C] 还是 [N, C, H, W]
-            if volume_batch.dim() == 4 and volume_batch.shape[3] == 3: # 格式: [N, H, W, C]
-                # 1. 转换为 [N, C, H, W]
-                temp_weit = volume_batch.permute(0, 3, 1, 2) # -> [4, 3, 256, 256]
-                # 2. 取平均值
-                weit_gray = torch.mean(temp_weit, dim=1, keepdim=True) # -> [4, 1, 256, 256]
-            elif volume_batch.dim() == 4 and volume_batch.shape[1] == 3: # 格式: [N, C, H, W]
-                # 1. 直接取平均值
-                weit_gray = torch.mean(volume_batch, dim=1, keepdim=True) # -> [4, 1, 256, 256]
-            else: # 假设已经是 1 通道
-                weit_gray = volume_batch
-            # --- 修复 4 结束 ---
-
-            # 现在 label_batch 是 [0, 1]
-            # 现在 weit_gray 是 [4, 1, 256, 256]
-            # 可以安全地调用所有损失函数
+            # 2. (关键) 一次性将所有数据移到 GPU
+            #    (推荐: 在 DataLoader 中设置 pin_memory=True)
+            volume_batch = volume_batch.cuda(non_blocking=True)
+            label_batch = label_batch.cuda(non_blocking=True)
+            edges_batch = edges_batch.cuda(non_blocking=True)
             
+            # --- (已移除) ---
+            # (移除了所有旧的CPU处理代码)
+            # 移除: label_batch.dim() 检查
+            # 移除: get_gt_bnd(...)
+            # 移除: label_batch[label_batch != 0] = 1
+            # 移除: label_batch.float()
+            # -------------------------------
+
             with autocast():
                 if "panet" in self.opt.model['name']:
                     lateral_map_3, lateral_map_2, lateral_map_1, edge_map, swin_out, panet_out = self.net(volume_batch)
                     
-                    loss_swin = structure_loss(swin_out, label_batch, weit=weit_gray)
-                    loss_panet = structure_loss(panet_out, label_batch, weit=weit_gray)
-                    loss = structure_loss(lateral_map_3, label_batch, weit=weit_gray) + \
-                           structure_loss(lateral_map_2, label_batch, weit=weit_gray) + \
-                           structure_loss(lateral_map_1, label_batch, weit=weit_gray) + \
-                           3 * dice_loss(edge_map, edges) + loss_swin + loss_panet
+                    loss_swin = structure_loss(swin_out, label_batch)
+                    loss_panet = structure_loss(panet_out, label_batch)
+                    loss = structure_loss(lateral_map_3, label_batch) + \
+                           structure_loss(lateral_map_2, label_batch) + \
+                           structure_loss(lateral_map_1, label_batch) + \
+                           3 * dice_loss(edge_map, edges_batch) + loss_swin + loss_panet 
                 else:
                     lateral_map_3, lateral_map_2, lateral_map_1, edge_map, swin_out = self.net(volume_batch)
-                    print("hhhhh")
-                    print(lateral_map_3.shape)
-                    print(lateral_map_2.shape)
-                    print(lateral_map_1.shape)
-                    print(edge_map.shape)
-                    print(swin_out.shape)
-                    print(f"--- DEBUG: label_batch unique values: {torch.unique(label_batch)}")
-                    print(f"--- DEBUG: label_batch dtype: {label_batch.dtype}")
-                    loss_swin = structure_loss(swin_out, label_batch, weit=weit_gray)
-                    loss = structure_loss(lateral_map_3, label_batch, weit=weit_gray) + \
-                           structure_loss(lateral_map_2, label_batch, weit=weit_gray) + \
-                           structure_loss(lateral_map_1, label_batch, weit=weit_gray) + \
-                           3 * dice_loss(edge_map, edges) + loss_swin
+                    
+                    loss_swin = structure_loss(swin_out, label_batch)
+                    loss = structure_loss(lateral_map_3, label_batch) + \
+                           structure_loss(lateral_map_2, label_batch) + \
+                           structure_loss(lateral_map_1, label_batch) + \
+                           3 * dice_loss(edge_map, edges_batch) + loss_swin # <-- (已修改) 使用 edges_batch
 
             scaler.scale(loss).backward()
             scaler.unscale_(self.optimizer)
@@ -123,34 +107,30 @@ class netTrainer(NetworkTrainer):
         val_losses = AverageMeter()
         with torch.no_grad():
             for i_batch, sampled_batch in enumerate(self.val_loader):
+                
+                # --- (已修改) ---
+                # 1. 获取预处理好的数据
+                # (注意: 你的val_loss没有用'edges', 所以我们只取 'image' 和 'label')
                 volume_batch, label_batch = sampled_batch['image'], sampled_batch['label']
-                volume_batch, label_batch = volume_batch.cuda(), label_batch.cuda()
+                
+                # 2. 移动到 GPU
+                volume_batch = volume_batch.cuda(non_blocking=True)
+                label_batch = label_batch.cuda(non_blocking=True)
 
-                # --- 修复 1 (关键): 归一化标签值 [0, 255] -> [0, 1] ---
-                label_batch[label_batch != 0] = 1
-                label_batch = label_batch.long() 
-                # --- 修复 1 结束 ---
-
-                # --- 修复 2 (关键): 正确计算 weit_gray ---
-                if volume_batch.dim() == 4 and volume_batch.shape[3] == 3: # 格式: [N, H, W, C]
-                    temp_weit = volume_batch.permute(0, 3, 1, 2)
-                    weit_gray = torch.mean(temp_weit, dim=1, keepdim=True)
-                elif volume_batch.dim() == 4 and volume_batch.shape[1] == 3: # 格式: [N, C, H, W]
-                    weit_gray = torch.mean(volume_batch, dim=1, keepdim=True)
-                else: # 假设已经是 1 通道
-                    weit_gray = volume_batch
-                # --- 修复 2 结束 ---
+                # --- (已移除) ---
+                # (移除了所有旧的CPU处理代码)
+                # -------------------------------
 
                 if "panet" in self.opt.model['name']:
                     lateral_map_3, lateral_map_2, lateral_map_1, edge_map, swin_out, panet_out = self.net(volume_batch)
                     
-                    val_loss_swin = structure_loss(swin_out, label_batch, weit=weit_gray)
-                    val_loss_panet = structure_loss(panet_out, label_batch, weit=weit_gray)
+                    val_loss_swin = structure_loss(swin_out, label_batch)
+                    val_loss_panet = structure_loss(panet_out, label_batch)
                     val_loss = dice_loss(lateral_map_1, label_batch) + val_loss_swin + val_loss_panet
                 else:
                     lateral_map_3, lateral_map_2, lateral_map_1, edge_map, swin_out = self.net(volume_batch)
                     
-                    val_loss_swin = structure_loss(swin_out, label_batch, weit=weit_gray)
+                    val_loss_swin = structure_loss(swin_out, label_batch)
                     val_loss = dice_loss(lateral_map_1, label_batch) + val_loss_swin
 
                 val_losses.update(val_loss.item(), volume_batch.size(0))
@@ -191,4 +171,4 @@ class netTrainer(NetworkTrainer):
             if (epoch > self.opt.train['train_epochs'] / 2.) and (epoch % self.opt.train['checkpoint_freq'] == 0):
                 save_checkpoint(state, epoch, self.opt.train['save_dir'], True)
 
-    logging.info("training finished")
+        logging.info("training finished")

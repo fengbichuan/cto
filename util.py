@@ -5,61 +5,70 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 
+# (新函数：添加到 util.py)
+def get_single_bnd(gt_2d):
+    """
+    为数据加载器 (Dataset) 优化的版本。
+    gt_2d: 输入的单个mask, 形状为 (H, W)，值可以为 0-255
+    返回 (H, W) 的边缘 NumPy 数组
+    """
+    # 1. 确保 mask 是 0 或 1
+    #    (注意：我们不再需要 .copy()，因为 get_gt_bnd 已经做了)
+    gt_2d_binary = (gt_2d > 0).astype(np.uint8)
+    
+    # 2. 创建一个空的 2D 边缘图
+    bnd_2d = np.zeros_like(gt_2d_binary).astype(np.uint8) # bnd 形状为 (H, W)
+    
+    # 3. 遍历所有类别（通常 gt_2d_binary.max() 只是 1）
+    #    (这是从你原始的 get_gt_bnd 循环中提取的逻辑)
+    for j in range(1, gt_2d_binary.max() + 1):
+        
+        _gt_2d_j = (gt_2d_binary == j).astype(np.uint8)
+        
+        # 4. 在 2D 数组上安全地使用 2D disk(2)
+        _gt_dil_2d = dilation(_gt_2d_j, disk(2))
+        
+        # 5. 计算 2D 边界坐标 (布尔值数组)
+        _bnd_2d_coords = (_gt_dil_2d - _gt_2d_j == 1)
+        
+        # 6. 使用 2D 坐标索引来更新 2D 的 bnd_2d
+        bnd_2d[_bnd_2d_coords] = 1
+            
+    return bnd_2d # 返回 (H, W)
 
-# def get_gt_bnd(gt):
-#     # get ground truth boundary using dilation
-#     gt = (gt > 0).astype(np.uint8).copy()
-#     bnd = np.zeros_like(gt).astype(np.uint8)
-#     for i in range(gt.shape[0]):
-#         _mask = gt[i]
-#         for j in range(1, _mask.max()+1):
-#             # print("maskShape:", _mask.shape)
-#             # print("maskSize:", _mask.size)
-#             _gt = (_mask == j).astype(np.uint8).copy()
-#             _gt_dil = dilation(_gt, disk(2))
-#             bnd[i][_gt_dil - _gt == 1] = 1
-#     return bnd
 def get_gt_bnd(gt):
     """
-    gt: 输入的批次, 形状为 (B, H, W, C), 例如 (32, 256, 256, 3)
+    (*** 已修复 ***)
+    gt: 输入的批次, 形状为 (B, H, W) 或 (B, H, W, C)
+    始终返回 (B, H, W)
     """
-    # 将 gt 转换为二值（0或1）
-    # gt 形状仍为 (B, H, W, C)
+    # 1. 确保 gt 是 (B, H, W)
+    if gt.ndim == 4:
+        gt = gt[..., 0] # 取第0个通道
+        
     gt = (gt > 0).astype(np.uint8).copy()
+    bnd = np.zeros_like(gt).astype(np.uint8) # bnd 形状为 (B, H, W)
     
-    # bnd 形状也为 (B, H, W, C)
-    bnd = np.zeros_like(gt).astype(np.uint8)
-    
-    # 1. 遍历批次 (Batch)
+    # 2. 遍历批次 (Batch)
     for i in range(gt.shape[0]):
         
-        # _mask_3c 形状为 (H, W, C), 例如 (256, 256, 3)
-        _mask_3c = gt[i]
-        
-        # 2. 假设3个通道相同, 只取第0个通道进行2D处理
-        # _mask_2d 形状为 (H, W), 例如 (256, 256)
-        _mask_2d = _mask_3c[:, :, 0]
+        _mask_2d = gt[i] # _mask_2d 形状为 (H, W)
         
         # 3. 遍历所有类别（通常 _mask_2d.max() 只是 1）
         for j in range(1, _mask_2d.max() + 1):
             
-            # _gt_2d 形状为 (H, W)
             _gt_2d = (_mask_2d == j).astype(np.uint8).copy()
             
             # 4. 在 2D 数组上安全地使用 2D disk(2)
-            # _gt_dil_2d 形状为 (H, W)
             _gt_dil_2d = dilation(_gt_2d, disk(2))
             
             # 5. 计算 2D 边界坐标 (布尔值数组)
-            # _bnd_2d_coords 形状为 (H, W)
             _bnd_2d_coords = (_gt_dil_2d - _gt_2d == 1)
             
-            # 6. 使用 2D 坐标索引来更新 3D 的 bnd[i]
-            # Numpy 会自动将 (H, W) 的布尔索引应用到 (H, W, C) 数组上
-            # 将所有通道上符合边界条件的位置都设为 1
+            # 6. 使用 2D 坐标索引来更新 2D 的 bnd[i]
             bnd[i][_bnd_2d_coords] = 1
             
-    return bnd
+    return bnd # 返回 (B, H, W)
 
 def poly_lr(optimizer, init_lr, curr_epoch, max_epoch, power=0.9):
     lr = init_lr * (1 - float(curr_epoch) / max_epoch) ** power
@@ -67,12 +76,23 @@ def poly_lr(optimizer, init_lr, curr_epoch, max_epoch, power=0.9):
         param_group['lr'] = lr
 
 
-def structure_loss(pred,mask,weit=None):
+def structure_loss(pred, mask):
+    # pred (logits) 可能是低分辨率, e.g., (B, 1, 24, 32)
+    # mask (label) 是高分辨率, e.g., (B, H, W)
+    
     if len(mask.shape) == 3:
-        mask = mask.unsqueeze(1)
-    weit = 1 + 5 * torch.abs(F.avg_pool2d(mask.float(), kernel_size=31, stride=1, padding=15) - mask)
+        mask = mask.unsqueeze(1) # mask -> (B, 1, H, W)
+    
     WIOU = IOULoss(smooth=1)
     WCE = WCELoss()
-    iou_loss = WIOU(pred,mask,weit)
-    ce_loss = WCE(pred,mask,weit)
-    return (iou_loss+ce_loss)
+    
+    # --- (关键修复: 保留上采样) ---
+    # 在计算损失前, 检查 pred 和 mask 的形状是否一致
+    # 如果不一致, 将 pred 上采样到 mask 的大小
+    # if pred.shape[2:] != mask.shape[2:]:
+    #     pred = F.interpolate(pred, size=mask.shape[2:], mode='bilinear', align_corners=False)
+    # --- 修复结束 ---
+    
+    iou_loss = WIOU(pred, mask)
+    ce_loss = WCE(pred, mask)
+    return (iou_loss + ce_loss)

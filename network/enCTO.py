@@ -793,20 +793,20 @@ class CTO_stitchvit_with_swin(nn.Module):
         swin_out = self.swin_transformer(c1)
         # 执行变换
         swin_out = self.model_2(swin_out) # 新代码
-        print(f"输入形状: {swin_out.shape}")
-        print(f"方法二 (Conv2d + Upsample) 输出形状: {swin_out.shape}")
-        print("Swin_out:")
-        print(swin_out.shape)
+        #print(f"输入形状: {swin_out.shape}")
+        #print(f"方法二 (Conv2d + Upsample) 输出形状: {swin_out.shape}")
+        #print("Swin_out:")
+        #print(swin_out.shape)
         
 
-        print(c3.shape)
-        print(c2.shape)
-        print(c1.shape)
-        print(o3.shape)
-        print(o2.shape)
-        print(o1.shape)
-        print(oe.shape)
-        print("Swin_out:",swin_out.shape)
+        #print(c3.shape)
+        #print(c2.shape)
+        #print(c1.shape)
+        #print(o3.shape)
+        #print(o2.shape)
+        #print(o1.shape)
+        #print(oe.shape)
+        #print("Swin_out:",swin_out.shape)
 
         return o3, o2, o1, oe, swin_out
 
