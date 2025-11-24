@@ -112,34 +112,58 @@ class IEL(nn.Module):
         return x
   
   
-# Lightweight Cross Attention (I_LCA)
 class I_LCA(nn.Module):
-    def __init__(self, dim,num_heads, bias=False):
+    def __init__(self, dim, num_heads=None, bias=False):
         super(I_LCA, self).__init__()
+        self.dim = dim
         self.norm = LayerNorm(dim)
-        self.gdfn = IEL(dim)
-        self.ffn = CAB(dim, num_heads, bias=bias)
         
-    def forward(self, x, y):
-        # x 是跳跃连接 (e.g., x2r, [B, 64, 32, 32])
-        # y 是上采样特征 (e.g., c3, [B, 64, 16, 16])
+        # 1. 频域门控 (Global Context)
+        # 参数化复数权重
+        self.complex_weight = nn.Parameter(torch.randn(dim, 2, dtype=torch.float32) * 0.02)
         
-        # ==================== BUG FIX START ====================
-        # 复制 DM 模块的 F.interpolate 逻辑
-        # 检查 y 的空间尺寸是否与 x 匹配
-        if y.size()[2:] != x.size()[2:]:
-            # 如果不匹配，将 y (来自下层) 上采样到 x (当前层) 的尺寸
-            y_resized = F.interpolate(y, x.size()[2:], mode='bilinear', align_corners=False)
-        else:
-            # 如果匹配 (例如在 dm3 中)，则直接使用
-            y_resized = y
-        # ==================== BUG FIX END ====================
+        # 2. 局部细化 (Local Detail)
+        self.local_conv = nn.Sequential(
+            nn.Conv2d(dim*2, dim, 3, padding=1, groups=dim, bias=bias),
+            nn.BatchNorm2d(dim),
+            nn.GELU()
+        )
+        
+        # 3. 动态特征调制
+        self.modulate = nn.Sequential(
+            nn.Conv2d(dim, dim, 1),
+            nn.Sigmoid()
+        )
 
-        # 保持与 DM 相同的(x, y)输入顺序
-        # 使用 y_resized 而不是 y
-        x = x + self.ffn(self.norm(x),self.norm(y_resized))
-        x = x + self.gdfn(self.norm(x)) 
-        return x
+    def forward(self, x, y):
+        # x: Shallow, y: Deep
+        if y.size()[2:] != x.size()[2:]:
+            y = F.interpolate(y, x.size()[2:], mode='bilinear', align_corners=False)
+            
+        B, C, H, W = x.shape
+        
+        # --- 分支1: 频域全局融合 ---
+        # 将 x 和 y 融合后变换到频域
+        fusion_input = x + y
+        # FFT
+        feat_fft = torch.fft.rfft2(fusion_input, norm='ortho')
+        weight = torch.view_as_complex(self.complex_weight)
+        # 频域滤波：只处理通道维度，自适应调整频率分量
+        # 注意：这里简化了 GlobalFilter，使其适应任意分辨率
+        # 我们广播 weight 到 (C, H, W//2 + 1)
+        feat_fft = feat_fft * weight.reshape(1, C, 1, 1) 
+        # IFFT
+        global_feat = torch.fft.irfft2(feat_fft, s=(H, W), norm='ortho')
+        
+        # --- 分支2: 局部卷积融合 ---
+        local_feat = self.local_conv(torch.cat([x, y], dim=1))
+        
+        # --- 最终聚合 ---
+        # 类似 Gated Linear Unit
+        gate = self.modulate(global_feat)
+        out = local_feat * gate + x # 残差连接
+        
+        return self.norm(out)
 
 # 
 # ==============================================================================
